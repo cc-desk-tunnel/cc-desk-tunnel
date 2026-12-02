@@ -8,6 +8,8 @@
 
 Claude Code on your own server, working on every computer you own.
 
+**简体中文** · [English](README.en.md)
+
 </div>
 
 ## 💡 这是什么
