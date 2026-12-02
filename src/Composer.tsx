@@ -1,0 +1,501 @@
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
+import {
+  ArrowUp,
+  Folder,
+  GitBranch,
+  Play,
+  Plus,
+  RefreshCw,
+  Shrink,
+  FolderSync,
+  Square,
+  SquareSlash,
+} from 'lucide-react';
+import { isWindowsPath } from '@cc-desk-tunnel/protocol';
+import type {
+  Task,
+  AccountQuota,
+  Effort,
+  NativeCapabilities,
+  NativeMetrics,
+  NativeSession,
+  PermissionMode,
+  Session,
+} from '@cc-desk-tunnel/protocol';
+import { useT } from './i18n.ts';
+import { slashCommands } from './commands.ts';
+import ComposerControls from './ComposerControls.tsx';
+import TaskChecklist from './TaskChecklist.tsx';
+import MessageInput, { messageLimit } from './MessageInput.tsx';
+import type { MessageInputHandle } from './MessageInput.tsx';
+import PermissionMenu from './PermissionMenu.tsx';
+import { IconButton } from './ui.tsx';
+import type { MenuPosition } from './ui.tsx';
+
+export type Scenario = 'chat' | 'tool' | 'question' | 'plan' | 'error';
+// A draft that is only a slash and an optional command name opens the command menu.
+const slashDraft = /^[/\\][^ \n]*$/;
+
+// The branch the project's working tree is on, read from the project by the desktop; it is looked at again
+// whenever the window comes back to the front or a run ends, the moments it may have changed.
+function useBranch(path: string, running: boolean) {
+  const [branch, setBranch] = useState<string | null>(null);
+  useEffect(() => {
+    if (!window.desktop) return;
+    let current = true;
+    const read = () =>
+      void window.desktop!.gitBranch(path).then(
+        (value) => current && setBranch(value),
+        () => current && setBranch(null),
+      );
+    read();
+    window.addEventListener('focus', read);
+    return () => {
+      current = false;
+      window.removeEventListener('focus', read);
+    };
+  }, [path, running]);
+  return branch;
+}
+
+export default function Composer({
+  session,
+  projectName,
+  chooseProject,
+  draft,
+  setDraft,
+  native,
+  connected,
+  busy,
+  refreshing,
+  canRefreshModels,
+  ownsRun,
+  inputDisabled,
+  controlsDisabled,
+  slashOpen,
+  setSlashOpen,
+  canCompact,
+  scenario,
+  setScenario,
+  capabilities,
+  nativeSession,
+  metrics,
+  quota,
+  tasks,
+  openAccount,
+  send,
+  resume,
+  compact,
+  refresh,
+  configure,
+  stop,
+  syncInstructions,
+}: {
+  session: Session;
+  // Absent for a session that belongs to no project.
+  projectName: string | null;
+  // Opens the list of projects the session can be moved to; absent while it cannot be moved.
+  chooseProject?: (position: MenuPosition) => void;
+  draft: string;
+  setDraft: (text: string) => void;
+  native: boolean;
+  connected: boolean;
+  busy: boolean;
+  refreshing: boolean;
+  canRefreshModels: boolean;
+  ownsRun: boolean;
+  inputDisabled: boolean;
+  controlsDisabled: boolean;
+  slashOpen: boolean;
+  setSlashOpen: (open: boolean) => void;
+  canCompact: boolean;
+  scenario: Scenario;
+  setScenario: (scenario: Scenario) => void;
+  capabilities: NativeCapabilities | null;
+  nativeSession: NativeSession | null;
+  metrics: NativeMetrics | null;
+  quota: AccountQuota | null;
+  // Claude Code's task list as the session's events leave it.
+  tasks: Task[];
+  openAccount: () => void;
+  // Sends the draft, or the text given instead of it.
+  send: (text?: string) => void;
+  // Present when the session's last turn was stopped or cut off: takes it up again without a message.
+  resume?: () => void;
+  compact: () => void;
+  refresh: () => void;
+  configure: (values: {
+    model?: string | null;
+    effort?: Effort | null;
+    permissionMode?: PermissionMode;
+  }) => Promise<void>;
+  stop: () => void;
+  // Opens the sync of the project's instructions and skills with the service, where it can be done.
+  syncInstructions?: () => void;
+}) {
+  const t = useT();
+  const input = useRef<MessageInputHandle>(null);
+  const tooLong = draft.length > messageLimit;
+  const toolbar = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const bar = toolbar.current!;
+    const fit = () => {
+      bar.classList.remove('compact-permission');
+      bar.classList.add('measuring');
+      bar.classList.toggle(
+        'compact-permission',
+        bar.lastElementChild!.getBoundingClientRect().right +
+          parseFloat(getComputedStyle(bar).paddingRight) >
+          bar.getBoundingClientRect().right,
+      );
+      bar.classList.remove('measuring');
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(bar);
+    for (const child of bar.children) observer.observe(child);
+    return () => observer.disconnect();
+  }, [session, native, capabilities, nativeSession, !!resume, !!draft.trim()]);
+  const branch = useBranch(session.projectPath, !!session.activeRun);
+  const [dropping, setDropping] = useState(false);
+  // The command menu: this window's own actions, then Claude Code's commands that fit what follows the slash. Enter
+  // runs the one picked; Tab or a click puts a command in the box, to be given its arguments.
+  // Until the keys pick one, the first that can be used is picked.
+  const [pick, setPick] = useState<number | null>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  const typed = slashOpen ? draft.slice(1).toLowerCase() : '';
+  const items: {
+    key: string;
+    icon: ReactNode;
+    title: ReactNode;
+    detail: ReactNode;
+    disabled: boolean;
+    run: () => void;
+    fill?: string;
+  }[] = [
+    ...('compact'.startsWith(typed)
+      ? [
+          {
+            key: 'compact',
+            icon: <Shrink />,
+            title: t('session:composer.compact'),
+            detail: metrics?.context
+              ? t('session:composer.contextUsed', { percent: metrics.context.percentage })
+              : '/compact',
+            disabled: controlsDisabled || !canCompact,
+            run: compact,
+          },
+        ]
+      : []),
+    ...(syncInstructions && 'sync'.startsWith(typed)
+      ? [
+          {
+            key: 'sync',
+            icon: <FolderSync />,
+            title: t('session:composer.sync'),
+            detail: t('session:composer.syncDetail'),
+            disabled: false,
+            run: () => {
+              setSlashOpen(false);
+              setDraft('');
+              syncInstructions();
+            },
+          },
+        ]
+      : []),
+    ...('refresh'.startsWith(typed)
+      ? [
+          {
+            key: 'refresh',
+            icon: <RefreshCw />,
+            title: t('session:composer.refresh'),
+            detail: t('session:composer.refreshDetail'),
+            disabled: controlsDisabled || refreshing,
+            run: () => {
+              setSlashOpen(false);
+              setDraft('');
+              refresh();
+            },
+          },
+        ]
+      : []),
+    ...(slashOpen ? slashCommands(t, capabilities, typed) : []).map((command) => ({
+      key: `/${command.name}`,
+      icon: <SquareSlash />,
+      title: (
+        <>
+          /{command.name}
+          {command.argumentHint && <em>{command.argumentHint}</em>}
+        </>
+      ),
+      detail: command.description,
+      disabled: inputDisabled,
+      run: () => send(`/${command.name}`),
+      fill: `/${command.name} `,
+    })),
+  ];
+  const menuShown = native && slashOpen && items.length > 0;
+  const at =
+    pick === null
+      ? Math.max(
+          0,
+          items.findIndex((item) => !item.disabled),
+        )
+      : Math.min(pick, items.length - 1);
+  useEffect(() => {
+    menu.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
+  }, [at, menuShown]);
+  function fill(text: string) {
+    setDraft(text);
+    setSlashOpen(false);
+    input.current?.focus();
+  }
+  // A file reaches Claude as its Windows path in the message, where it was put: Claude reads it through the
+  // execution channel, the same way it reads the project. The box shows it as the file (see MessageInput).
+  function attach(paths: string[]) {
+    if (paths.length) input.current?.insert(paths);
+  }
+  const shown = useRef(session.id);
+  shown.current = session.id;
+  // Files copied in Explorer have a path. A picture that is only on the clipboard (a screenshot, an image
+  // copied from a page) has none: the client saves it on this computer and its path is attached like any other.
+  async function paste(files: File[]) {
+    const pasted = session.id;
+    const found: string[] = [];
+    for (const file of files) {
+      const path = window.desktop!.pathForFile(file);
+      if (path) found.push(path);
+      else if (file.type.startsWith('image/'))
+        try {
+          found.push(
+            await window.desktop!.saveImage(file.type, new Uint8Array(await file.arrayBuffer())),
+          );
+        } catch {
+          // A picture that could not be saved is left out; the rest is still attached.
+        }
+    }
+    if (shown.current === pasted) attach(found);
+  }
+  return (
+    <div className="composer-area">
+      <TaskChecklist tasks={tasks} working={busy} />
+      {menuShown && (
+        <div
+          className="slash-menu"
+          role="listbox"
+          aria-label={t('session:composer.commands')}
+          ref={menu}
+        >
+          {items.map((item, index) => (
+            <button
+              key={item.key}
+              type="button"
+              role="option"
+              aria-selected={index === at}
+              disabled={item.disabled}
+              // The message box keeps the focus, and with it the keys.
+              onMouseDown={(event) => event.preventDefault()}
+              onMouseEnter={() => setPick(index)}
+              onClick={() => (item.fill ? fill(item.fill) : item.run())}
+            >
+              {item.icon}
+              <span>
+                {item.title}
+                <small>{item.detail}</small>
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+      <div className="composer-context">
+        <button
+          type="button"
+          className="chip quiet"
+          aria-label={t('session:composer.project')}
+          aria-haspopup="menu"
+          title={session.projectPath}
+          disabled={!chooseProject}
+          onClick={(event) => {
+            const box = event.currentTarget.getBoundingClientRect();
+            chooseProject!({ x: box.left, y: box.top - 6, above: true });
+          }}
+        >
+          <Folder />
+          <span>{projectName ?? t('session:composer.plain')}</span>
+        </button>
+        {branch && (
+          <span className="chip quiet" title={t('session:composer.branch')}>
+            <GitBranch />
+            <span>{branch}</span>
+          </span>
+        )}
+      </div>
+      <form
+        className={`composer ${dropping ? 'dropping' : ''}`}
+        onSubmit={(event) => {
+          event.preventDefault();
+          send();
+        }}
+        onDragOver={(event) => {
+          if (!window.desktop || inputDisabled || !event.dataTransfer.types.includes('Files'))
+            return;
+          event.preventDefault();
+          setDropping(true);
+        }}
+        onDragLeave={() => setDropping(false)}
+        onDrop={(event) => {
+          setDropping(false);
+          if (!window.desktop || inputDisabled || !event.dataTransfer.files.length) return;
+          event.preventDefault();
+          void paste([...event.dataTransfer.files]);
+        }}
+      >
+        <MessageInput
+          ref={input}
+          windows={isWindowsPath(session.projectPath)}
+          placeholder={
+            session.activeRun?.surface === 'terminal'
+              ? t('session:composer.inTerminal')
+              : t('session:composer.placeholder')
+          }
+          value={draft}
+          disabled={inputDisabled}
+          onChange={(text) => {
+            setDraft(text);
+            setSlashOpen(native && slashDraft.test(text));
+            setPick(null);
+          }}
+          onPaste={(event) => {
+            // Pasted text is left to the browser, also when a program put a picture of it beside the text.
+            if (!window.desktop || !event.clipboardData.files.length) return;
+            const files = [...event.clipboardData.files];
+            const text = event.clipboardData.getData('text/plain');
+            const usable = files.filter(
+              (file) =>
+                window.desktop!.pathForFile(file) || (!text && file.type.startsWith('image/')),
+            );
+            if (!usable.length) return;
+            event.preventDefault();
+            void paste(usable);
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') {
+              setSlashOpen(false);
+              return;
+            }
+            if (menuShown && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+              event.preventDefault();
+              setPick((at + (event.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length);
+              return;
+            }
+            if (menuShown && event.key === 'Tab' && !event.shiftKey) {
+              event.preventDefault();
+              const command = items[at].fill;
+              if (command) fill(command);
+              return;
+            }
+            if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+              // A touch keyboard has no Shift+Enter: there Enter starts a new line and the send button sends.
+              if (!menuShown && matchMedia('(pointer: coarse)').matches) return;
+              event.preventDefault();
+              if (!menuShown) {
+                if (!tooLong) send();
+              } else if (!items[at].disabled) items[at].run();
+            }
+          }}
+        />
+        <div className="composer-toolbar" ref={toolbar}>
+          {window.desktop && (
+            <IconButton
+              title={t('session:composer.addFiles')}
+              className="attach-button"
+              disabled={inputDisabled}
+              onClick={() => void window.desktop!.chooseFiles().then(attach)}
+            >
+              <Plus />
+            </IconButton>
+          )}
+          {!native ? (
+            <label className="scenario-label">
+              {t('session:simulation.scenario')}
+              <select
+                aria-label={t('session:simulation.label')}
+                value={scenario}
+                onChange={(event) => setScenario(event.target.value as Scenario)}
+                disabled={!!session.activeRun || busy}
+              >
+                <option value="chat">{t('session:simulation.chat')}</option>
+                <option value="tool">{t('session:simulation.approval')}</option>
+                <option value="question">{t('session:simulation.question')}</option>
+                <option value="plan">{t('session:simulation.plan')}</option>
+                <option value="error">{t('session:simulation.upstreamError')}</option>
+              </select>
+            </label>
+          ) : (
+            <PermissionMenu
+              mode={session.permissionMode}
+              disabled={controlsDisabled}
+              change={(permissionMode) => void configure({ permissionMode })}
+            />
+          )}
+          <span className="toolbar-space" />
+          {native && (
+            <ComposerControls
+              key={session.id}
+              model={session.model}
+              effort={session.effort}
+              capabilities={capabilities}
+              nativeSession={nativeSession}
+              metrics={metrics}
+              quota={quota}
+              openAccount={openAccount}
+              disabled={controlsDisabled}
+              configure={configure}
+              refresh={refresh}
+              refreshing={refreshing}
+              canRefreshModels={canRefreshModels}
+            />
+          )}
+          {session.activeRun &&
+            session.activeRun.waiting !== 'background' &&
+            session.activeRun.surface !== 'terminal' && (
+              <IconButton
+                title={t('session:composer.stop')}
+                className="stop-button"
+                disabled={!connected || !ownsRun || busy}
+                onClick={stop}
+              >
+                <Square />
+              </IconButton>
+            )}
+          {resume && !draft.trim() ? (
+            <IconButton
+              title={t('session:composer.continue')}
+              className="send-button"
+              onClick={resume}
+            >
+              <Play />
+            </IconButton>
+          ) : (
+            (!session.activeRun || native) && (
+              <button
+                type="submit"
+                className="icon-button send-button"
+                aria-label={t('session:composer.send')}
+                title={
+                  tooLong
+                    ? t('session:composer.tooLong', { limit: messageLimit })
+                    : t('session:composer.send')
+                }
+                disabled={!draft.trim() || tooLong || inputDisabled}
+              >
+                <ArrowUp />
+              </button>
+            )
+          )}
+        </div>
+      </form>
+    </div>
+  );
+}
